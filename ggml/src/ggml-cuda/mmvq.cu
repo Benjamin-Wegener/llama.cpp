@@ -685,10 +685,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                 if (small_k) {
                     return nwarps;
                 }
-                if (table_id == MMVQ_PARAMETERS_PASCAL) {
-        return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, halve_iters);
-    }
-    if (table_id == MMVQ_PARAMETERS_GB10) {
+                if (table_id == MMVQ_PARAMETERS_GB10) {
                     return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;
                 }
                 return table_id == MMVQ_PARAMETERS_GENERIC && mmvq_two_rows_ncols1(type) ? (type == GGML_TYPE_Q1_0 ? 4 : 2) : 1;
