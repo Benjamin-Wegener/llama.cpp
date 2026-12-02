@@ -71,6 +71,11 @@ static __device__ __forceinline__ int ggml_cuda_ar_signal_get(const int * p) {
 // false-sharing stalls on the polling GPU.
 static constexpr size_t GGML_CUDA_AR_ARRIVAL_STRIDE = 64;
 
+// Pre-Volta spin backoff, in SM clock cycles, used in place of __nanosleep().
+// ~128 cycles is ~100 ns at the P100's 1328 MHz boost clock, matching the
+// __nanosleep(100) it stands in for.
+static constexpr long long GGML_CUDA_AR_SPIN_BACKOFF_CYCLES = 128;
+
 // Number of blocks the chunked kernel launches with.  Each block stripes a
 // disjoint slice of the data and synchronizes through its own arrival-token
 // slot so multiple SMs can pump PCIe stores in parallel.
@@ -168,7 +173,15 @@ static __global__ void ggml_cuda_ar_kernel(
 #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
             __nanosleep(100);
 #else
-            NO_DEVICE_CODE;
+            // Pascal has no __nanosleep.  The point of the backoff is to keep
+            // the polling thread from saturating the PCIe link with reads of
+            // the peer's mapped arrival slot, so a short clock-based delay
+            // serves the same purpose.  clock64() is per-SM and monotonic
+            // within a kernel launch, which is all this needs.
+            const long long t_wait_0 = clock64();
+            while (clock64() - t_wait_0 < GGML_CUDA_AR_SPIN_BACKOFF_CYCLES) {
+                // busy-wait
+            }
 #endif // GGML_USE_HIP
         }
     }
@@ -405,14 +418,16 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         return nullptr;
     }
 
-    // The chunked kernel uses __nanosleep (NVIDIA, sm70+) or
-    // __builtin_amdgcn_s_sleep (AMD).
+    // The chunked kernel's spin backoff uses __nanosleep on Volta+ and a
+    // clock64() delay loop on Pascal.  Both the mapped-host-memory transport
+    // and the volatile arrival flags work on Pascal, so sm_60/sm_61 qualify.
+    // Tested on GP100 (Tesla P100); sm_61 shares the same code path.
     for (size_t i = 0; i < n_devices; ++i) {
         const int cc = ggml_cuda_info().devices[devices[i]].cc;
-        if (cc < GGML_CUDA_CC_VOLTA) {
+        if (cc < GGML_CUDA_CC_PASCAL) {
             GGML_LOG_DEBUG("%s: internal AllReduce requires compute capability >= %d "
                            "(device %d has cc=%d); falling back\n",
-                           __func__, GGML_CUDA_CC_VOLTA, devices[i], cc);
+                           __func__, GGML_CUDA_CC_PASCAL, devices[i], cc);
             return nullptr;
         }
     }
